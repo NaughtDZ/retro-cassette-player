@@ -1,6 +1,6 @@
 # 复古磁带播放器（Retro Cassette Player）
 
-**v1.2.1** · Python + PySide6 · 全矢量界面 · 自带静态 ffmpeg
+**v1.2.2** · Python + PySide6 · 全矢量界面 · 自带静态 ffmpeg
 
 ![主界面](docs/images/hero.png)
 
@@ -265,6 +265,7 @@ tests/verify_playlist_io.py  播放列表读写自检（M3U8 往返 + 会话恢�
 .\.venv\Scripts\python.exe tests\verify_tape_params.py     # 逐个参数扫描：谁有效、谁会把输出搞坏
 .\.venv\Scripts\python.exe tests\verify_fx_latency.py      # 实测"改参数 → 生效"的延迟
 .\.venv\Scripts\python.exe tests\verify_double_audio.py     # 启动预载 → 播放：只能有一个解码进程
+.\.venv\Scripts\python.exe tests\verify_review_fixes.py     # 逻辑修复回归（字幕编码/暂停态 seek/重绘裁剪/性能）
 .\.venv\Scripts\python.exe tests\diag_audio_underrun.py    # 实测输出链路欠载（真实设备，音量 0 不出声）
 .\.venv\Scripts\python.exe tests\bench_frames.py           # 帧耗时基准
 ```

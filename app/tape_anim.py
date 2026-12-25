@@ -59,8 +59,15 @@ class TapeAnimator(QObject):
             self.burst_dir = 1.0 if direction > 0 else -1.0
 
     def trigger_swap(self):
-        """触发"拔出→插入"换带动画（仅 idle 时生效）。"""
-        if self.mode == "idle":
+        """触发"拔出→插入"换带动画。
+
+        - idle：正常开始一轮；
+        - 正在"插入"阶段时又来一次（用户在动画里连点切歌）：换带请求必须在拔出完成时
+          再发一次 swap_requested，否则新曲目永远不会被装载、声音还停在上一首；
+          所以从插入退回拔出重新走一轮；
+        - 正在"拔出"阶段：不动，拔出完成时主程序读的是最新的 current。
+        """
+        if self.mode in ("idle", "inserting"):
             self.mode = "ejecting"
             self.t = 0.0
             self._swapped = False

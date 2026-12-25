@@ -87,7 +87,7 @@ class PlayerApp:
         self._meter_timer.start()
         self.model.changed.connect(self._on_model_changed)
         self.model.current_changed.connect(self.pl_win.set_current)   # 切歌只重绘列表两行
-        self.pl_win.play_requested.connect(self._play_index)
+        self.pl_win.play_requested.connect(self._play_from_playlist)
         # 播放列表：拖入文件 / 拖动排序 / 行右键三项
         self.pl_win.files_dropped.connect(self.add_files)
         self.pl_win.reorder_requested.connect(self.on_playlist_reorder)
@@ -139,9 +139,19 @@ class PlayerApp:
         pos = settings_mod.window_pos(s, "deck")
         if pos is not None:
             self.deck_win.move(*pos)
-        if w.get("playlist_topmost"):
-            self.pl_win.setWindowFlags(self.pl_win.windowFlags() | Qt.WindowStaysOnTopHint)
-            self.pl_win.show() if w.get("playlist_visible") else self.pl_win.hide()
+        # 置顶与可见性都按配置恢复。以前只在 playlist_topmost 为真时才处理，
+        # 用户把置顶关掉或隐藏列表后，下次启动又会被强行打开并置顶。
+        flags = self.pl_win.windowFlags()
+        if w.get("playlist_topmost", True):
+            flags |= Qt.WindowStaysOnTopHint
+        else:
+            flags &= ~Qt.WindowStaysOnTopHint
+        if flags != self.pl_win.windowFlags():
+            self.pl_win.setWindowFlags(flags)
+        if w.get("playlist_visible", True):
+            self.pl_win.show()
+        else:
+            self.pl_win.hide()
 
         # 歌词窗：恢复样式、位置、可见性（首次运行不显示）
         ly = s.get("lyric") or {}
@@ -202,8 +212,21 @@ class PlayerApp:
     # ---------------- 播放列表：排序与行操作 ----------------
     def on_playlist_reorder(self, src, dst):
         if self.model.move_track(src, dst):
-            self.pl_win.rebuild(self.model.tracks, self.model.current)
-            self.pl_win.clear_selection()      # 下标整体变了，旧选择不再指着原来那几首
+            # model.changed 已经触发 _on_model_changed（重建列表），这里不再重复 rebuild；
+            # 只清选择——下标整体变了，旧选择不再指着原来那几首
+            self.pl_win.clear_selection()
+
+    def _play_from_playlist(self, idx):
+        """列表里双击某行 = 播放它：即便当前处于暂停/停止态，也要真的开始播放。
+
+        以前直接连到 _play_index，而它用 self.want_play 决定 start_playing——
+        暂停后 want_play=False，于是双击新曲目只换标签不出声。
+        """
+        n = len(self.model.tracks)
+        if not (0 <= idx < n):
+            return
+        self.want_play = True
+        self._play_index(idx)
 
     def _forward_key_to_deck(self, ev):
         """焦点在播放列表上时，未处理的按键转给底座，快捷键手感保持一致。"""
@@ -250,10 +273,19 @@ class PlayerApp:
         p, _f = QFileDialog.getOpenFileName(
             self.deck_win, "选择字幕文件", os.path.dirname(t.path),
             "字幕 (*.lrc *.srt *.vtt *.ass *.ssa);;所有文件 (*)")
-        if p:
-            self.lyric_win.set_manual_subtitle(t.path, p)
+        if not p:
+            return
+        is_current = row == self.model.current
+        # 只有给"正在播的这首"选字幕才立刻切换显示；给别的曲目选只是登记，
+        # 不能把当前这首歌正在显示的歌词顶掉（以前 set_manual_subtitle 会无条件 set_track）
+        self.lyric_win.set_manual_subtitle(t.path, p, reload=is_current)
+        if is_current:
             if not self.lyric_win.isVisible():
                 self._toggle_lyric(True)
+        else:
+            QMessageBox.information(
+                self.deck_win, "手动选择字幕",
+                f"已为《{t.title}》指定字幕：\n{os.path.basename(p)}\n\n播放这首时生效。")
 
     def on_playlist_remove(self, rows, confirm=None):
         """把选中的曲目移出播放列表（只动列表，不碰磁盘上的文件）。
@@ -385,7 +417,7 @@ class PlayerApp:
               f"（当前第 {cur + 1} 首，进度 {float(data.get('position') or 0.0):.1f}s）")
         # 恢复完列表再同步字幕：_apply_settings 跑在 _restore_session 之前，
         # 那时 model 还是空的，同步只会拿到 None。这里补一次（同一首会去重）。
-        self._sync_lyric_track(force=True)
+        # 只调 _rescan_subtitles 一次即可：它内部就是 forced sync（以前这里连着调了两次，扫两遍盘）。
         self._rescan_subtitles()
 
     def _preload(self, track, position):
@@ -662,8 +694,10 @@ class PlayerApp:
             print(f"[player] 解码失败，跳过：{self.engine.path}")
         j = self.model.auto_next_index()
         n = len(self.model.tracks)
-        if failed and n > 1 and (j < 0 or j == self.model.current):
-            j = (max(0, self.model.current) + 1) % n      # 跳过坏文件继续播
+        if failed and (j < 0 or j == self.model.current):
+            # 解码失败要跳过坏文件继续播；但列表里只剩这一首时没有"下一首"可跳，
+            # 直接停下来——否则 单曲循环/列表循环 会对着坏文件无限重试（空转 + 反复报错）。
+            j = (max(0, self.model.current) + 1) % n if n > 1 else -1
         if j < 0:
             self.want_play = False
             self.deck.set_playing(False)
@@ -784,7 +818,7 @@ class PlayerApp:
         act_lyr_through.triggered.connect(lambda checked: self._toggle_lyric_transparent(checked))
         act_about.triggered.connect(
             lambda: QMessageBox.about(self.deck_win, "复古磁带播放器",
-                                      "复古磁带播放器 v1.2.1\n"
+                                      "复古磁带播放器 v1.2.2\n"
                                       "底层：ffmpeg 解码 · PySide6 矢量界面 · Dusk TapeMachine DSP\n"
                                       "皮肤包目录：skins\\\n"
                                       "字幕：音频同目录的 .lrc / .srt / .vtt / .ass / .ssa"))

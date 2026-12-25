@@ -32,7 +32,7 @@ DEFAULTS = {
         "console": None,
         "console_visible": False,
         "playlist_topmost": True,
-        "playlist_visible": False,
+        "playlist_visible": True,     # 首次运行与以前一样显示列表；用户隐藏后会记住 False
     },
 }
 

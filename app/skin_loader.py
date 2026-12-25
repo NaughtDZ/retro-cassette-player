@@ -75,7 +75,8 @@ class Skin:
         self.colors = dict(DEFAULT_COLORS)
         self.layout = {k: tuple(v) for k, v in DEFAULT_LAYOUT.items()}
         self.assets = {}        # key -> ("svg", QSvgRenderer) | ("pix", QPixmap)
-        self._pm_cache = {}     # key -> QPixmap：SVG 的光栅缓存（避免每帧重新光栅化）
+        self._pm_cache = {}     # (key, w, h) -> QPixmap：SVG 的光栅缓存（避免每帧重新光栅化）
+        self._scaled_cache = {} # (key, w, h) -> QPixmap：PNG 资源缩放后的缓存（避免逐帧 SmoothTransformation）
         if pack_dir and os.path.isdir(pack_dir):
             self._load_pack(pack_dir)
 
@@ -143,8 +144,9 @@ class Skin:
     # ---------------- 绘制 ----------------
     def _asset_pixmap(self, key, size):
         """把 SVG 资源按尺寸光栅化成位图并缓存：动画帧只贴图，不再逐帧矢量光栅化。"""
-        pm = self._pm_cache.get(key)
-        if pm is not None and pm.size() == size:
+        ck = (key, size.width(), size.height())
+        pm = self._pm_cache.get(ck)
+        if pm is not None:
             return pm
         renderer = self.assets[key][1]
         pm = QPixmap(size)
@@ -153,7 +155,21 @@ class Skin:
         pt.setRenderHint(QPainter.Antialiasing)
         renderer.render(pt, QRectF(QRect(QPoint(0, 0), size)))
         pt.end()
-        self._pm_cache[key] = pm
+        if len(self._pm_cache) > 256:        # 尺寸变化（缩放窗口）产生的旧条目别无限涨
+            self._pm_cache.clear()
+        self._pm_cache[ck] = pm
+        return pm
+
+    def _scaled_pixmap(self, key, size):
+        """PNG 资源按目标尺寸平滑缩放并缓存：以前 draw_asset 每次调用都重新
+        SmoothTransformation 一遍，逐帧动画（卷径/指针/进度条）会反复缩放同一张图。"""
+        ck = (key, size.width(), size.height())
+        pm = self._scaled_cache.get(ck)
+        if pm is None:
+            pm = self.assets[key][1].scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            if len(self._scaled_cache) > 256:
+                self._scaled_cache.clear()
+            self._scaled_cache[ck] = pm
         return pm
 
     def asset_size(self, key, fallback=(520, 356)):
@@ -179,8 +195,7 @@ class Skin:
                     size = QSize(int(rect.width()), int(rect.height()))
                     p.drawPixmap(QPointF(rect.left(), rect.top()), self._asset_pixmap(key, size))
                 else:
-                    # 同样只认枚举（int 会 TypeError）
-                    pm = obj.scaled(rect.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    pm = self._scaled_pixmap(key, rect.size())
                     x = rect.x() + (rect.width() - pm.width()) // 2
                     y = rect.y() + (rect.height() - pm.height()) // 2
                     p.drawPixmap(x, y, pm)
@@ -225,7 +240,7 @@ class Skin:
         if a[0] == "svg":
             return self._asset_pixmap(key, size)
         # PySide6 的 scaled() 只认枚举，传 1/2 这类整数会直接抛 TypeError
-        return a[1].scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return self._scaled_pixmap(key, size)
 
     def draw_rotated(self, p, key, rect, angle_deg, fallback=None):
         """把资源绕**图片中心**旋转后绘制（旋钮指针 / VU 指针）。

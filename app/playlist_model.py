@@ -33,6 +33,7 @@ class PlaylistModel(QObject):
         self.current = -1
         self.loop_mode = self.MODE_SEQUENCE
         self._shuffle_hist: list[int] = []    # 随机模式下的播放历史（供"上一首"回退）
+        self._by_path = None                  # {path: index} 惰性索引：apply_meta 不再 O(n) 线性扫
         # 批量探测元数据时合并刷新：否则上千首会触发上千次列表重建
         self._meta_dirty = False
         self._meta_timer = QTimer(self)
@@ -50,6 +51,8 @@ class PlaylistModel(QObject):
                 tracks.append(Track(p))
         self.tracks = tracks
         self.current = -1
+        self._shuffle_hist.clear()        # 旧列表的下标在新列表里没有意义
+        self._by_path = None
         self.changed.emit()
 
     def add_files(self, paths):
@@ -62,7 +65,14 @@ class PlaylistModel(QObject):
                 self.tracks.append(Track(p))
                 added = True
         if added:
+            self._by_path = None
             self.changed.emit()
+
+    def _path_index(self):
+        """惰性构建 path → index；任何结构变化（增删/重排/换列表）后置 None 重建。"""
+        if self._by_path is None:
+            self._by_path = {t.path: i for i, t in enumerate(self.tracks)}
+        return self._by_path
 
     def move_track(self, src, dst):
         """把 src 处的曲目移到 dst 处（dst 是"插入到这份下标之前"，可为 len）。
@@ -79,14 +89,21 @@ class PlaylistModel(QObject):
             dst -= 1
         dst = max(0, min(len(self.tracks), dst))
         self.tracks.insert(dst, t)
-        cur = self.current
-        if cur >= 0:
-            if cur == src:
-                self.current = dst
-            elif src < cur <= dst:
-                self.current = cur - 1
-            elif dst <= cur < src:
-                self.current = cur + 1
+
+        def adjust(i):
+            if i == src:
+                return dst
+            if src < i <= dst:
+                return i - 1
+            if dst <= i < src:
+                return i + 1
+            return i
+
+        if self.current >= 0:
+            self.current = adjust(self.current)
+        # 随机历史里的下标同样要跟着移动，否则"上一首"会跳到别的曲目上
+        self._shuffle_hist = [adjust(h) for h in self._shuffle_hist]
+        self._by_path = None
         self.changed.emit()
         return True
 
@@ -124,17 +141,19 @@ class PlaylistModel(QObject):
         self.tracks = kept
         self.current = new_cur
         self._shuffle_hist = [remap[h] for h in self._shuffle_hist if h in remap]
+        self._by_path = None
         self.changed.emit()
         return len(dead)
 
     def apply_meta(self, path, meta):
-        for t in self.tracks:
-            if t.path == str(path):
-                t.title = meta.get("title") or t.title
-                t.artist = meta.get("artist", "")
-                t.album = meta.get("album", "")
-                t.duration = float(meta.get("duration", 0.0) or 0.0)
-                break
+        idx = self._path_index().get(str(path))
+        if idx is None:
+            return
+        t = self.tracks[idx]
+        t.title = meta.get("title") or t.title
+        t.artist = meta.get("artist", "")
+        t.album = meta.get("album", "")
+        t.duration = float(meta.get("duration", 0.0) or 0.0)
         # 200ms 内的批量结果合并成一次 changed：列表只重建一次，而不是每首一次
         self._meta_dirty = True
         if not self._meta_timer.isActive():
@@ -209,6 +228,10 @@ class PlaylistModel(QObject):
         if m == self.MODE_REPEAT_ONE:
             return i
         if m == self.MODE_SHUFFLE:
+            # 自动播完也是在"随机前进"，同样要把当前曲目记进历史，
+            # 否则播完一首后按"上一首"回不到刚才那首。
+            if i >= 0:
+                self._shuffle_hist.append(i)
             return self._random_index()
         j = (i + 1) % n
         if j == 0 and m == self.MODE_SEQUENCE:

@@ -595,37 +595,41 @@ class ConsoleSurface(QWidget):
 
     def mousePressEvent(self, e):
         pos = e.position()
-        if self.close_rect.contains(pos.toPoint()):
+        left = e.button() == Qt.LeftButton
+        # 顶栏/分区开关只认左键：右键以前也会把 POWER 或分区开关切掉
+        if left and self.close_rect.contains(pos.toPoint()):
             self.closed.emit()
             return
-        if self.power_rect.contains(pos.toPoint()):          # 顶栏总开关
+        if left and self.power_rect.contains(pos.toPoint()):  # 顶栏总开关
             self.total_on = not self.total_on
             self.power_toggled.emit(self.total_on)
             self.update()
             return
-        for zi in range(len(self.zone_rects)):               # 分区开关
-            module = ZONE_MODULES[zi] if zi < len(ZONE_MODULES) else None
-            if module and self.zone_toggle_rect(zi).contains(pos.toPoint()):
-                on = not bool(self.modules.get(module, True))
-                self.modules[module] = on
-                self.module_toggled.emit(module, on)
-                self.update()
-                return
+        if left:
+            for zi in range(len(self.zone_rects)):           # 分区开关
+                module = ZONE_MODULES[zi] if zi < len(ZONE_MODULES) else None
+                if module and self.zone_toggle_rect(zi).contains(pos.toPoint()):
+                    on = not bool(self.modules.get(module, True))
+                    self.modules[module] = on
+                    self.module_toggled.emit(module, on)
+                    self.update()
+                    return
         c = self._hit(pos)
         if c is None:
-            # 面板空白处：拖动整个窗口。注意 surface 铺满窗口，事件不会自动冒泡给
-            # ConsoleWindow，所以拖动必须在这里自己实现（否则只有投影边距能拖）。
-            self._drag_win_off = e.globalPosition().toPoint() - self.window().pos()
-            self.setCursor(Qt.ClosedHandCursor)
+            if left:                                          # 只有左键落在空白处才拖窗口
+                self._drag_win_off = e.globalPosition().toPoint() - self.window().pos()
+                self.setCursor(Qt.ClosedHandCursor)
             return
         if c.kind == "knob":
-            if e.button() == Qt.LeftButton:
+            if left:
                 # 垂直拖动（主流旋钮交互）：记下按下时的 y 与值，向上拖 = 增大。
                 # 不再用"绕着圆心转"，那个方向还跟真实旋钮相反（逆时针增大）。
                 self._drag, self._drag_ref = c, (pos.y(), self.values.get(c.name, c.lo))
                 self.setCursor(Qt.SizeVerCursor)
-        elif e.button() == Qt.LeftButton:
+        elif left:
             self._bump_switch(c, +1)
+        elif e.button() == Qt.RightButton:
+            self._bump_switch(c, -1)                          # 挡位：右键反向（模块说明一直这么写）
         self.update()
 
     def _bump_switch(self, c: Control, direction: int):

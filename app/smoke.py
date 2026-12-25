@@ -479,6 +479,17 @@ def main():
     assert p.engine.playing and p.engine._proc is not None, "点播放没有真正开始播放"
     print(f"[smoke] 启动预载 → 点播放 OK（预载缓冲 {buf0:.1f}s 受控，旧进程已掐掉）")
 
+    # ---------- 12. 暂停态双击列表曲目 → 直接起播（以前只切标签不出声） ----------
+    p.toggle_play()                                    # 暂停
+    pump(0.15)
+    assert not p.engine.playing, "暂停失败"
+    assert len(p.model.tracks) >= 2, "列表曲目不够，无法验证"
+    p.pl_win.play_requested.emit(1)                    # 等价于双击列表第 2 行
+    pump(0.8)
+    assert p.model.current == 1 and p.engine.playing, \
+        f"暂停态双击列表曲目没起播：current={p.model.current} playing={p.engine.playing}"
+    print("[smoke] 暂停态双击播放列表曲目 OK（换曲并起播）")
+
     print("[smoke] ALL PASS — tests/shots/ 下已更新截图")
     if saved_session is not None:              # 放回用户会话
         try:

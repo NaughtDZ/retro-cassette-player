@@ -92,7 +92,7 @@ class DeckWidget(QWidget):
         self._clock.start()
         self._timer = QTimer(self)      # 必须持引用：局部变量会被 GC，定时器随之失效
         self._timer.setTimerType(Qt.PreciseTimer)     # 换带动画要的是稳定节拍，不是省电
-        self._timer.setInterval(8)
+        self._timer.setInterval(16)    # 60fps：原 8ms（125fps）肉眼无差别，却把 CPU 绘制翻倍
         self._timer.timeout.connect(self._tick)
         self._timer.start()
 
@@ -114,16 +114,26 @@ class DeckWidget(QWidget):
         self.update(self._tape_rect())
 
     def set_progress(self, pos, dur):
+        old_pos = self.pos_now
         self.pos_now = pos
         self.dur_total = dur if dur and dur > 0 else 0.0
         self._anim.progress = min(1.0, pos / dur) if dur and dur > 0 else 0.0
         sec = int(pos)
-        if sec != self._shown_sec:        # 秒数变了才重绘，播放时每秒约 7 次刷新计数器
+        # 整秒变化（LCD 数字）或位置有变化（进度条/卷径）都要重绘：
+        # 以前只在整秒变化时重绘，暂停态在同一秒内 seek 时进度条与带卷不会动。
+        if sec != self._shown_sec or abs(pos - old_pos) > 1e-6:
             self._shown_sec = sec
             self.update(self._tape_rect())
 
     def set_playing(self, b):
-        self.playing = bool(b)
+        b = bool(b)
+        if b == self.playing:
+            return
+        self.playing = b
+        # 播放/暂停键的图标在静态层里（缓存 key 含 playing）。以前只改字段不重绘，
+        # 而暂停后 _tick 不再产生动画重绘 → 键帽图标还停在"暂停"，看起来像没暂停。
+        r = self.skin.rect("btn_play")
+        self.update(r if r is not None else self.rect())
 
     def set_loop_mode(self, m):
         self.loop_mode = max(0, min(3, int(m)))      # 0=顺序 1=单曲 2=列表 3=随机
@@ -377,11 +387,18 @@ class DeckWidget(QWidget):
         self.update(rect)
 
     def _tape_rect(self):
-        """磁带动画影响的区域（含拔出方向的上方余量），用于局部重绘。"""
+        """磁带动画影响的区域（含拔出方向的上方余量、磁带槽位投影的下方余量），用于局部重绘。"""
         r = self.skin.rect("tape")
         if r is None:
             return self.rect()
-        return r.adjusted(-24, -56, 24, 24)
+        return r.adjusted(-24, -56, 24, 40)
+
+    def _knob_visual_rect(self):
+        """旋钮实际占用的区域：旋钮本身 + 下方 VOL 读数文字（不含周围的空白余量）。"""
+        r = self._knob_rect()
+        cy = r.center().y()
+        readout = QRect(r.left() - 14, cy + r.width() // 2 + 1, r.width() + 28, 14)
+        return r.united(readout)
 
     # ---------------- 绘制 ----------------
     def _static_layer(self):
@@ -407,11 +424,17 @@ class DeckWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)   # 换带时磁带会旋转，位图别出锯齿
+        clip = ev.rect()
         # 背景留空：窗口是透明的，只有底座/磁带/按钮被绘制出来
         p.drawPixmap(0, 0, self._static_layer())
-        self._paint_vu(p)            # 两侧 VU 表（指针带惯性，独立实时绘制）
-        self._paint_knob(p)          # 音量旋钮实时画（转一下只重绘旋钮那一小块）
-        self._paint_tape(p)
+        # 按脏区只画受影响的部件：播放时 60fps 的局部刷新只动磁带，
+        # 不必每一帧都把两侧 VU 表、音量旋钮和整张静态层重新合成一遍。
+        if any(clip.intersects(self._vu_rect(side)) for side in (0, 1)):
+            self._paint_vu(p)            # 两侧 VU 表（指针带惯性，独立实时绘制）
+        if clip.intersects(self._knob_visual_rect()):
+            self._paint_knob(p)          # 音量旋钮实时画（转一下只重绘旋钮那一小块）
+        if clip.intersects(self._tape_rect()):
+            self._paint_tape(p)
         p.end()
 
     def _paint_base(self, p):

@@ -517,6 +517,9 @@ class AudioEngine(QObject):
             self._buf.clear()
             self._consumed = int(pos * BYTES_PER_SEC)
         if was_paused:
+            # 暂停态虽然不重启解码，但位置确实变了，必须把新位置发出去——
+            # 否则进度条 / LCD / 歌词窗还停在旧位置（键盘 ←→ 暂停时跳转的 bug）。
+            self.position_changed.emit(pos)
             return                      # 暂停态只记录位置，不重启解码
         self._spawn(self.path, pos)
         self.position_changed.emit(pos)

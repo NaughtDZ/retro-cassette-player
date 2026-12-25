@@ -50,7 +50,9 @@ def _parse_lrc(text):
         body = _TIME_TAG.sub("", line).strip()
         for mm, ss in tags:
             try:
-                t = int(mm) * 60.0 + float(ss.replace(":", ".")) + offset
+                # LRC 规范 [offset:N]：正值把整条时间轴"提前" N 毫秒（shifts time up），
+                # 所以显示时刻 = 标签时刻 − offset。以前写成 +offset，正值反而延后。
+                t = int(mm) * 60.0 + float(ss.replace(":", ".")) - offset
             except ValueError:
                 continue
             out.append((max(0.0, t), body))
@@ -71,6 +73,12 @@ def _parse_srt(text):
         start = _hms(g[0], g[1], g[2], g[3])
         end = _hms(g[4], g[5], g[6], g[7])
         rest = text[m.end():]
+        nl = rest.find("\n")
+        if nl < 0:
+            continue
+        # 丢掉时间行剩下的部分：WebVTT 允许在时间后面跟 cue settings
+        # （align:start / position:0% 等），以前这些会被当成歌词正文的第一行。
+        rest = rest[nl + 1:]
         block = rest.split("\n\n", 1)[0]
         lines = []
         for ln in block.strip().splitlines():
@@ -126,12 +134,14 @@ def _parse_ass(text):
 
 
 def parse_subtitle(path):
-    """按扩展名解析字幕，统一返回 [(开始秒, 结束秒, 文本)]，失败返回 []。"""
+    """按扩展名解析字幕（自动识别 UTF-8 / UTF-16 / GBK 等编码），
+    统一返回 [(开始秒, 结束秒, 文本)]，失败返回 []。"""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+        with open(path, "rb") as f:
+            raw = f.read()
     except OSError:
         return []
+    text = _decode_text(raw).replace("\r\n", "\n").replace("\r", "\n")
     ext = os.path.splitext(path)[1].lower()
     if ext == ".lrc":
         return _parse_lrc(text)
@@ -140,6 +150,41 @@ def parse_subtitle(path):
     if ext in (".ass", ".ssa"):
         return _parse_ass(text)
     return []
+
+
+def _decode_text(raw, truncated=False):
+    """字幕文件解码：UTF-8（含 BOM）优先，其次 UTF-16、GB18030（GBK 超集）、Big5。
+
+    Windows 上大量 .lrc / .srt 是 ANSI（GBK）或 UTF-16（记事本选"Unicode"），
+    以前固定按 UTF-8 + errors="replace" 读：中文全成乱码，内容嗅探也彻底失效。
+    truncated=True 表示只读了前 96KB，末尾可能截断在一个多字节字符中间，先去掉尾部 4 字节。
+    """
+    if truncated and len(raw) > 4:
+        raw = raw[:-4]
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if len(raw) >= 4:                       # 无 BOM 的 UTF-16：隔字节大量 0 字节
+        zeros_even = raw[0::2].count(0)
+        zeros_odd = raw[1::2].count(0)
+        if zeros_odd > len(raw) // 4 and zeros_odd > zeros_even * 2:
+            try:
+                return raw.decode("utf-16-le")
+            except UnicodeDecodeError:
+                pass
+        if zeros_even > len(raw) // 4 and zeros_even > zeros_odd * 2:
+            try:
+                return raw.decode("utf-16-be")
+            except UnicodeDecodeError:
+                pass
+    for enc in ("utf-8-sig", "gb18030", "big5"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
 
 
 # ---- 自动嗅探字幕 ------------------------------------------------------------
@@ -153,7 +198,7 @@ def _content_mentions(path, needles):
             head = f.read(_HINT_BYTES)
     except OSError:
         return False
-    low = head.decode("utf-8", "ignore").lower()
+    low = _decode_text(head, truncated=len(head) >= _HINT_BYTES).lower()
     return any(n and n.lower() in low for n in needles)
 
 
@@ -189,15 +234,18 @@ def find_subtitle(audio_path, title=None):
         elif _content_mentions(p, needles):
             rank = 1
         else:
-            rank = 2
+            continue
         try:
             mtime = os.path.getmtime(p)
         except OSError:
             mtime = 0.0
         ranked.append((rank, -mtime, p))
-    ranked.sort()
-    # "唯一字幕"兜底也算可用，所以直接返回最优的一个
-    return ranked[0][2]
+    if ranked:
+        ranked.sort()
+        return ranked[0][2]
+    # 兜底：目录里只有唯一一个字幕文件才拿它用。以前这里把所有"不匹配的字幕"
+    # 都按修改时间最新返回——目录里字幕一多就会给这首歌配上一份毫不相干的歌词。
+    return subs[0] if len(subs) == 1 else None
 
 
 DEFAULTS = {
@@ -263,7 +311,7 @@ class LyricWindow(QWidget):
         self._tick = QTimer(self)
         self._tick.setInterval(40)
         self._tick.timeout.connect(self._animate)
-        self._tick.start()
+        # 不在构造里启动：窗口可见时 showEvent 启动，隐藏时 hideEvent 停掉（见下）
 
     # ---------------- 对外接口 ----------------
     def set_track(self, audio_path, title=None):
@@ -278,8 +326,12 @@ class LyricWindow(QWidget):
         self._scroll = 0.0
         self.update()
 
-    def set_manual_subtitle(self, audio_path, sub_path):
-        """手动指定某首歌的字幕（存进 conf["manual"]，每首单独记）。"""
+    def set_manual_subtitle(self, audio_path, sub_path, reload=True):
+        """手动指定某首歌的字幕（存进 conf["manual"]，每首单独记）。
+
+        reload=False：只是给不属于当前正在播的那首歌做登记，不切换正在显示的歌词，
+        否则在列表里给另一首选字幕会把当前这首歌的歌词顶掉。
+        """
         m = dict(self.conf.get("manual") or {})
         if sub_path:
             m[audio_path] = sub_path
@@ -287,7 +339,8 @@ class LyricWindow(QWidget):
             m.pop(audio_path, None)
         self.conf["manual"] = m
         self._emit()
-        self.set_track(audio_path)
+        if reload:
+            self.set_track(audio_path)
 
     def set_position(self, sec):
         self._pos = max(0.0, float(sec or 0.0))
@@ -366,17 +419,32 @@ class LyricWindow(QWidget):
         return self._pixmap
 
     def _animate(self):
+        if not self.isVisible():
+            return
         idx = self.current_index()
+        changed = False
         if idx != self._idx:
             self._idx = idx
+            changed = True
         # 滚动偏移朝当前行收敛（0.25 的阻尼，看起来是"滑"过去而不是跳）
         target = float(max(0, idx))
         if abs(target - self._scroll) > 0.002:
             self._scroll += (target - self._scroll) * 0.25
+            changed = True
+        # 只在内容真的变了才重绘：以前静止（暂停、同一句歌词）时也 25fps 无条件 update，
+        # 白白烧 CPU 还触发整窗重排文字。
+        if changed:
             self.update()
-        elif self.lines and self.isVisible():
-            # 当前行不变也可能因暂停/拖动而需要重画
-            self.update()
+
+    # 窗口不可见时不跑 40ms 定时器；显示时再恢复动画驱动
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not self._tick.isActive():
+            self._tick.start()
+
+    def hideEvent(self, ev):
+        super().hideEvent(ev)
+        self._tick.stop()
 
     # ---------------- 绘制 ----------------
     def paintEvent(self, ev):
@@ -601,8 +669,10 @@ class LyricWindow(QWidget):
         elif act == a_top:
             self.set_conf(topmost=not self.conf.get("topmost", True))
         elif act == a_close:
+            # 关闭要同时把 enabled 置 False：否则下次启动 _apply_settings 看到
+            # enabled 仍为 True，又会把用户刚关掉的歌词窗弹出来。
+            self.set_conf(enabled=False)
             self.hide()
-            self._emit()
 
     def _pick_font(self):
         f = self._text_font()
